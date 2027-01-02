@@ -3,6 +3,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { latestResultCompletedAt } from "@t3tools/contracts/orchestrationV2";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -20,6 +21,8 @@ import { parseThreadKey, threadKey } from "./entities.ts";
 import * as EnvironmentSessions from "./environmentSessions.ts";
 import * as EnvironmentShells from "./environmentShells.ts";
 import { type AtomCommand, runAtomCommand } from "./runtime.ts";
+import type { EnvironmentThreadShell } from "./shell.ts";
+import { threadWokeAt } from "./threadSettled.ts";
 import { selectThreadShell } from "./threadShell.ts";
 import { type ThreadOpenLedger, ThreadOpens } from "./threadSearch.ts";
 
@@ -344,6 +347,36 @@ function startThreadVisitTracker(hooks: ThreadVisitTrackerHooks) {
       if (openClaimed) hooks.threadOpens.release(ref.environmentId, ref.threadId);
     },
   };
+}
+
+/**
+ * Wraps a thread shell atom so a scheduled wake takes effect without a newer server update,
+ * letting the visit tracker clear Woke as soon as the wake expires.
+ */
+export function createWakeAwareVisitShell(
+  threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>,
+) {
+  const family = Atom.family((key: string) => {
+    const ref = parseThreadKey(key);
+    return Atom.make((get) => {
+      const shell = get(threadShellAtom(ref));
+      if (shell === null) return null;
+      const now = DateTime.nowUnsafe();
+      const nowMs = now.epochMilliseconds;
+      const wokeAt = threadWokeAt(shell, { now: DateTime.formatIso(now) });
+      const wakeAtMs = shell.snoozedUntil == null ? NaN : Date.parse(shell.snoozedUntil);
+      if (wokeAt === null && wakeAtMs > nowMs) {
+        // oxlint-disable-next-line effecttsgo/global-timers -- Atom subscriptions run outside an Effect runtime
+        const timer = setTimeout(
+          () => get.refreshSelf(),
+          Math.min(wakeAtMs - nowMs + 50, 2_147_483_647),
+        );
+        get.addFinalizer(() => clearTimeout(timer));
+      }
+      return { ...shell, wokeAt };
+    }).pipe(Atom.withLabel(`thread-visit-shell:${key}`));
+  });
+  return (ref: ScopedThreadRef) => family(threadKey(ref));
 }
 
 /**

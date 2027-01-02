@@ -8,7 +8,12 @@ import {
   selectCaptainConversation,
 } from "@t3tools/client-runtime/state/captain";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { appThreadOpens } from "@t3tools/client-runtime/state/thread-search";
 import { resolveThreadRequest } from "@t3tools/client-runtime/state/thread-status";
+import {
+  createThreadVisitTracker,
+  createWakeAwareVisitShell,
+} from "@t3tools/client-runtime/state/thread-visits";
 import { cutOffRun } from "@t3tools/client-runtime/state/thread-history-merge";
 import { hasPendingMergeBack } from "@t3tools/client-runtime/state/thread-workflows";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -149,9 +154,9 @@ import {
   threadSendsInFlightAtom,
   threadStateAtom,
   unconfirmedEnvironmentAtom,
-  visitThread,
 } from "../../state/threads.ts";
-import { environmentPresentations } from "../../state/environments.ts";
+import { environmentCatalog, environmentPresentations } from "../../state/environments.ts";
+import { currentAppState, onAppStateChange } from "../../platform/deviceSignals.ts";
 import { vcsEnvironment } from "../../state/vcs.ts";
 import { notifyClipboardWriteStart, subscribeClipboardWriteStart } from "../../platform/native.ts";
 import { useIOSChromePosture } from "../../ui/chromePosture.ts";
@@ -515,6 +520,30 @@ function useSyncingMessages(threadRef: ScopedThreadRef, hasDetail: boolean) {
   return checkingIn && shown;
 }
 
+const wakeAwareVisitShell = createWakeAwareVisitShell(environmentThreadShells.threadShellAtom);
+
+// A result that lands in the background or under another screen is still unread, and its phone
+// alert must go out.
+function createScreenVisitTracker(screen: {
+  readonly isFocused: () => boolean;
+  readonly addListener: (type: "focus" | "blur", listener: () => void) => () => void;
+}) {
+  return createThreadVisitTracker({
+    threadOpens: appThreadOpens,
+    threadShellAtom: wakeAwareVisitShell,
+    sessionGenerationAtom: environmentCatalog.sessionGenerationAtom,
+    visit: threadEnvironment.visit,
+    viewingAtom: Atom.make((get) => {
+      const isViewed = () => screen.isFocused() && currentAppState() === "active";
+      const update = () => get.setSelf(isViewed());
+      get.addFinalizer(onAppStateChange(update));
+      get.addFinalizer(screen.addListener("focus", update));
+      get.addFinalizer(screen.addListener("blur", update));
+      return isViewed();
+    }).pipe(Atom.withLabel("mobile-nitro:thread-viewed")),
+  });
+}
+
 export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspectorPreviewProps }) {
   const theme = useTheme();
   const bottomInset = useBottomInset();
@@ -604,9 +633,8 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
   const projectTitle =
     useAtomValue(environmentProjects.projectsAtom, selectProjectTitle) ?? params.subtitle;
 
-  useEffect(() => {
-    void visitThread(threadRef);
-  }, [threadRef]);
+  const [threadVisitTracker] = useState(() => createScreenVisitTracker(navigation));
+  useAtomMount(threadVisitTracker(threadRef));
 
   const focused = useIsFocused();
   const shellRun = shell?.latestRun ?? null;
